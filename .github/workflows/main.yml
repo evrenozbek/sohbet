@@ -1,0 +1,280 @@
+
+name: OZEL MESAJ APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # 1. Kaynak kodunu indir
+      - name: Kaynak kodunu indir
+        uses: actions/checkout@v4
+
+      # 2. JDK 17 kur
+      - name: JDK 17 kur
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # 3. Gradle 8.9 kur
+      - name: Gradle 8.9 kur
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # 4. Android SDK kur
+      - name: Android SDK kur
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      # 5. Android SDK bileşenlerini yükle
+      - name: Android SDK bileşenlerini yükle
+        shell: bash
+        run: |
+          set -e
+
+          sdkmanager --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+          yes | sdkmanager --licenses || true
+
+      # 6. ZIP arşivini aç
+      - name: Android projesini ZIP içinden çıkar
+        shell: bash
+        run: |
+          set -e
+
+          ZIP_FILE="$GITHUB_WORKSPACE/OZEL_MESAJ_OTOMATIK.zip"
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            ZIP_FILE=$(find "$GITHUB_WORKSPACE" \
+              -maxdepth 1 -type f -iname "*.zip" | head -n 1)
+          fi
+
+          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
+            echo "HATA: ZIP dosyası bulunamadı!"
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/android-source"
+
+          unzip -oq "$ZIP_FILE" \
+            -d "$GITHUB_WORKSPACE/android-source"
+
+          echo "ZIP başarıyla açıldı."
+
+          find "$GITHUB_WORKSPACE/android-source" \
+            -maxdepth 4 -type f | head -n 150
+
+      # 7. Android projesini otomatik bul
+      - name: Projeyi otomatik bul
+        id: project
+        shell: bash
+        run: |
+          set -e
+
+          SOURCE="$GITHUB_WORKSPACE/android-source"
+
+          PROJECT_FILE=$(find "$SOURCE" -type f \
+            \( -name "settings.gradle" \
+            -o -name "settings.gradle.kts" \) \
+            -not -path "*/.gradle/*" \
+            -not -path "*/build/*" \
+            | head -n 1)
+
+          if [ -z "$PROJECT_FILE" ]; then
+            echo "HATA: Gradle projesi bulunamadı!"
+            find "$SOURCE" -maxdepth 6 -type f | head -n 250
+            exit 1
+          fi
+
+          PROJECT_DIR=$(realpath "$(dirname "$PROJECT_FILE")")
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Proje bulundu: $PROJECT_DIR"
+
+      # 8. Gradle Wrapper kontrolü
+      - name: Gradle Wrapper kontrolü
+        shell: bash
+        run: |
+          set -e
+
+          if [ -f "$PROJECT_DIR/gradlew" ]; then
+            chmod +x "$PROJECT_DIR/gradlew"
+            echo "Gradle Wrapper bulundu."
+          else
+            echo "Gradle Wrapper yok. Sistem Gradle kullanılacak."
+          fi
+
+      # 9. İmzalama bilgilerini kontrol et
+      - name: İmzalama bilgilerini kontrol et
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -e
+
+          for NAME in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!NAME}" ]; then
+              echo "HATA: $NAME eksik!"
+              exit 1
+            fi
+          done
+
+          echo "Dört imzalama bilgisi de bulundu."
+
+      # 10. Release APK derle ve imzala
+      - name: İmzalı Release APK derle
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -e
+
+          cd "$PROJECT_DIR"
+
+          echo "$KEYSTORE_BASE64" | base64 --decode \
+            > "$RUNNER_TEMP/release.jks"
+
+          if [ ! -s "$RUNNER_TEMP/release.jks" ]; then
+            echo "HATA: Keystore oluşturulamadı!"
+            exit 1
+          fi
+
+          if [ -f ./gradlew ]; then
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+
+          echo "Release APK derleniyor..."
+
+          "$GRADLE_CMD" assembleRelease \
+            -Pandroid.injected.signing.store.file="$RUNNER_TEMP/release.jks" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD" \
+            --no-daemon \
+            --stacktrace
+
+      # 11. APK dosyalarını bul
+      - name: APK dosyalarını bul
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p "$RUNNER_TEMP/release-apks"
+
+          find "$PROJECT_DIR" -type f \
+            -path "*/build/outputs/apk/*/*.apk" \
+            -print0 > "$RUNNER_TEMP/apk-list"
+
+          if [ ! -s "$RUNNER_TEMP/apk-list" ]; then
+            echo "HATA: APK bulunamadı!"
+            exit 1
+          fi
+
+          COUNT=0
+
+          while IFS= read -r -d '' APK; do
+            COUNT=$((COUNT + 1))
+
+            cp "$APK" \
+              "$RUNNER_TEMP/release-apks/${COUNT}-$(basename "$APK")"
+
+            echo "APK bulundu: $APK"
+
+          done < "$RUNNER_TEMP/apk-list"
+
+          echo "Toplam APK: $COUNT"
+
+      # 12. APK imzasını doğrula
+      - name: APK imzasını doğrula
+        shell: bash
+        run: |
+          set -e
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
+            -name apksigner -type f | sort -V | tail -n 1)
+
+          if [ -z "$APKSIGNER" ]; then
+            echo "HATA: apksigner bulunamadı!"
+            exit 1
+          fi
+
+          for APK in "$RUNNER_TEMP"/release-apks/*.apk; do
+
+            echo "İmza kontrolü: $APK"
+
+            "$APKSIGNER" verify \
+              --verbose \
+              --print-certs \
+              "$APK"
+
+          done
+
+          echo "APK imza doğrulaması başarılı."
+
+      # 13. APK dosyasını Actions bölümüne yükle
+      - name: APK dosyasını yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: OZEL-MESAJ-APK
+          path: ${{ runner.temp }}/release-apks/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      # 14. GitHub Releases bölümüne yükle
+      - name: GitHub Release oluştur ve APK yükle
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-build-${{ github.run_number }}-${{ github.run_attempt }}
+          name: OZEL MESAJ APK - Build ${{ github.run_number }}
+          body: |
+            OZEL MESAJ otomatik Release sürümü.
+
+            - Release APK oluşturuldu.
+            - APK imzalandı.
+            - APK imzası doğrulandı.
+            - GitHub Releases bölümüne yüklendi.
+
+          files: ${{ runner.temp }}/release-apks/*.apk
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # 15. Geçici dosyaları temizle
+      - name: Geçici dosyaları temizle
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/release.jks"
+          rm -f "$RUNNER_TEMP/apk-list"
+
+      # 16. İşlem tamamlandı
+      - name: İşlem tamamlandı
+        if: success()
+        run: |
+          echo "OZEL MESAJ APK başarıyla derlendi."
+          echo "İmzalandı ve GitHub Releases bölümüne yüklendi."
